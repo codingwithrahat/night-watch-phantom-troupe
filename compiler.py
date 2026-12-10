@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import time
 
 import httpx
 
@@ -108,64 +109,135 @@ def validate_compiled(r):
     return r
 
 
+def _candidates():
+    """Every (provider, key, model) we can try, in order. Rotated on each retry, so a
+    rate limit on one model or one project's key falls through to the next."""
+    gem_models = [m.strip() for m in os.environ.get(
+        "GEMINI_MODELS", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-flash-latest").split(",") if m.strip()]
+    gem_keys = []
+    for k in ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(2, 21)]:
+        if os.environ.get(k):
+            gem_keys.append(os.environ[k].strip())
+    gem_keys += [k.strip() for k in os.environ.get("GEMINI_API_KEYS", "").split(",") if k.strip()]
+    out = []
+    for m in gem_models:
+        for k in gem_keys:
+            out.append(("gemini", k, m))
+    # OpenAI-compatible providers (fast, with their own free tiers). provider name = base URL.
+    compat = []
+    if os.environ.get("OPENAI_API_KEY"):
+        compat.append((os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                       os.environ["OPENAI_API_KEY"], os.environ.get("OPENAI_MODEL", "gpt-4.1")))
+    if os.environ.get("GROQ_API_KEY"):
+        compat.append(("https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"],
+                       os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")))
+    if os.environ.get("CEREBRAS_API_KEY"):
+        compat.append(("https://api.cerebras.ai/v1", os.environ["CEREBRAS_API_KEY"],
+                       os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")))
+    for i, (base, key, model) in enumerate(compat):
+        out.insert(min(1 + i, len(out)), ("openai:" + base, key.strip(), model))
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        out.insert(min(2, len(out)), ("anthropic", os.environ["ANTHROPIC_API_KEY"],
+                                      os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")))
+    if not out:
+        raise RuntimeError("no LLM key configured")
+    return out
+
+
+_dead = {}   # (key, model) -> time until which we skip it (after a 429)
+
+
 async def _call_llm(text, attempt=0):
-    provider = os.environ.get("LLM_PROVIDER", "").lower()
-    if not provider:
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            provider = "anthropic"
-        elif os.environ.get("OPENAI_API_KEY"):
-            provider = "openai"
-        elif os.environ.get("GEMINI_API_KEY"):
-            provider = "gemini"
-        else:
-            raise RuntimeError("no LLM key configured")
+    now = time.monotonic()
+    all_c = _candidates()
+    cands = [c for c in all_c if _dead.get((c[1], c[2]), 0) <= now] or all_c
+    provider, key, model = cands[attempt % len(cands)]
+    try:
+        return await _call_one(provider, key, model, text)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 429:
+            # quota used up for this key+model: skip it for 15 minutes
+            _dead[(key, model)] = time.monotonic() + 900
+        raise
+
+
+async def _call_one(provider, key, model, text):
     user = "Rule text:\n" + text + "\n\nReturn only the JSON object."
     timeout = float(os.environ.get("LLM_TIMEOUT", "3.5"))
     async with httpx.AsyncClient(timeout=timeout) as client:
         if provider == "anthropic":
-            model = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")
             r = await client.post(
                 "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"],
-                         "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                         "content-type": "application/json"},
                 json={"model": model, "max_tokens": 1500, "temperature": 0,
                       "system": [{"type": "text", "text": SYSTEM_PROMPT,
                                   "cache_control": {"type": "ephemeral"}}],
                       "messages": [{"role": "user", "content": user}]})
             r.raise_for_status()
             return "".join(b.get("text", "") for b in r.json()["content"])
-        if provider == "openai":
-            model = os.environ.get("LLM_MODEL", "gpt-4.1")
-            base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-            r = await client.post(
-                base + "/chat/completions",
-                headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
-                json={"model": model, "temperature": 0,
-                      "response_format": {"type": "json_object"},
-                      "messages": [{"role": "system", "content": SYSTEM_PROMPT},
-                                   {"role": "user", "content": user}]})
+        if provider.startswith("openai:"):
+            base = provider[len("openai:"):]
+            body = {"model": model, "temperature": 0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                                 {"role": "user", "content": user}]}
+            if "gpt-oss" in model:
+                body["reasoning_effort"] = "low"
+            r = await client.post(base + "/chat/completions",
+                                  headers={"Authorization": "Bearer " + key}, json=body)
             r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
-        if provider == "gemini":
-            models = [m.strip() for m in os.environ.get(
-                "LLM_MODEL", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-flash-latest").split(",") if m.strip()]
-            model = models[attempt % len(models)]  # on retry, switch model (helps with 429 limits)
-            gen = {"temperature": 0, "responseMimeType": "application/json"}
-            level = os.environ.get("GEMINI_THINKING", "low")
-            if model.startswith("gemini-2.5"):
-                gen["thinkingConfig"] = {"thinkingBudget": 0}
-            elif level != "default":
-                gen["thinkingConfig"] = {"thinkingLevel": level}
-            r = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-                json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                      "contents": [{"role": "user", "parts": [{"text": user}]}],
-                      "generationConfig": gen})
-            r.raise_for_status()
-            parts = r.json()["candidates"][0]["content"]["parts"]
-            return "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    raise RuntimeError("unknown provider")
+        # gemini
+        gen = {"temperature": 0, "responseMimeType": "application/json"}
+        level = os.environ.get("GEMINI_THINKING", "low")
+        if model.startswith("gemini-2.5"):
+            gen["thinkingConfig"] = {"thinkingBudget": 0}
+        elif level != "default":
+            gen["thinkingConfig"] = {"thinkingLevel": level}
+        r = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key},
+            json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                  "contents": [{"role": "user", "parts": [{"text": user}]}],
+                  "generationConfig": gen})
+        r.raise_for_status()
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+
+_NUM_RE = re.compile(r"\d+")
+
+
+def _leaves(c):
+    if "all" in c:
+        for x in c["all"]:
+            yield from _leaves(x)
+    elif "any" in c:
+        for x in c["any"]:
+            yield from _leaves(x)
+    elif "not" in c:
+        yield from _leaves(c["not"])
+    else:
+        yield c
+
+
+def verify_numbers(text, compiled):
+    """Cheap check that costs no extra LLM call: every number said in the text must
+    appear in the compiled rule (as a value, inside a string or in a feature window),
+    and every integer value in the rule must have been said in the text."""
+    dump = json.dumps(compiled["when"], ensure_ascii=False)
+    for n in set(_NUM_RE.findall(text)):
+        if not re.search(r"(?<!\d)" + n + r"(?!\d)", dump):
+            return False
+    said = {int(n) for n in _NUM_RE.findall(text)}
+    for leaf in _leaves(compiled["when"]):
+        vals = leaf.get("value")
+        vals = vals if isinstance(vals, list) else [vals]
+        for v in vals:
+            if isinstance(v, int) and not isinstance(v, bool) and abs(v) not in said:
+                return False
+    return True
 
 
 async def compile_text(text):
@@ -177,6 +249,7 @@ async def compile_text(text):
         if h in _cache:
             return _cache[h]
         last = None
+        fallback = None
         attempt = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + float(os.environ.get("COMPILE_BUDGET", "7.2"))
@@ -184,13 +257,25 @@ async def compile_text(text):
             try:
                 raw = await asyncio.wait_for(_call_llm(text, attempt), timeout=deadline - loop.time())
                 r = validate_compiled(_extract_json(raw))
-                _cache[h] = r
-                return r
+                if verify_numbers(text, r):
+                    _cache[h] = r
+                    return r
+                # numbers don't match the text: keep it as a fallback, try once more
+                print("compile: number check failed, retrying", flush=True)
+                if fallback is None:
+                    fallback = r
+                attempt += 1
+                if attempt >= 3:
+                    break
+                continue
             except Exception as ex:  # retry while there is time (429, bad JSON, ...)
                 last = ex
                 attempt += 1
                 print("compile attempt failed:", repr(ex)[:300], flush=True)
                 await asyncio.sleep(0.3)
+        if fallback is not None:
+            _cache[h] = fallback
+            return fallback
         raise RuntimeError(f"compile failed: {last}")
 
 

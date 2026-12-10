@@ -592,10 +592,13 @@ async def decide(request: Request):
 async def diag():
     """Checks the LLM setup without revealing the key."""
     import os
-    from compiler import _call_llm
+    from compiler import _call_llm, _candidates
     info = {k: bool(os.environ.get(k)) for k in
-            ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")}
-    info["LLM_MODEL"] = os.environ.get("LLM_MODEL")
+            ("GEMINI_API_KEY", "GEMINI_API_KEYS", "GROQ_API_KEY", "CEREBRAS_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")}
+    try:
+        info["try_order"] = [f"{p.split('//')[-1].split('/')[0]}:{m}" for p, _k, m in _candidates()]
+    except Exception as e:
+        info["try_order"] = str(e)
     t = time.monotonic()
     try:
         raw = await asyncio.wait_for(_call_llm("If the amount is 5 or more, approve it with no fraud reason "
@@ -606,4 +609,5 @@ async def diag():
         info["llm"] = "error"
         info["detail"] = repr(e)[:300].replace(os.environ.get("GEMINI_API_KEY") or "\0", "***")
     info["seconds"] = round(time.monotonic() - t, 2)
+    info["cached_rules"] = len(__import__("compiler")._cache)
     return info
