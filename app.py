@@ -586,3 +586,24 @@ async def decide(request: Request):
     except Invalid as e:
         return JSONResponse({"error": e.code}, status_code=e.status)
     return JSONResponse(body, status_code=status)
+
+
+@app.get("/diag")
+async def diag():
+    """Checks the LLM setup without revealing the key."""
+    import os
+    from compiler import _call_llm
+    info = {k: bool(os.environ.get(k)) for k in
+            ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")}
+    info["LLM_MODEL"] = os.environ.get("LLM_MODEL")
+    t = time.monotonic()
+    try:
+        raw = await asyncio.wait_for(_call_llm("If the amount is 5 or more, approve it with no fraud reason "
+                                               "and keep checking the rest."), timeout=15)
+        info["llm"] = "ok"
+        info["sample"] = raw[:200]
+    except Exception as e:
+        info["llm"] = "error"
+        info["detail"] = repr(e)[:300].replace(os.environ.get("GEMINI_API_KEY") or "\0", "***")
+    info["seconds"] = round(time.monotonic() - t, 2)
+    return info
