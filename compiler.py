@@ -162,6 +162,9 @@ async def _call_llm(text, attempt=0):
         elif code in (400, 401, 403, 404):
             # bad key or model not allowed for this key: skip it for 1 hour
             _dead[(key, model)] = time.monotonic() + 3600
+        elif code >= 500:
+            # model overloaded right now: skip it for 1 minute
+            _dead[(key, model)] = time.monotonic() + 60
         raise
 
 
@@ -348,7 +351,10 @@ async def ping_all():
                 else:
                     return label, "skipped"
                 if r.status_code == 200:
+                    _dead.pop((key, model), None)
                     return label, "ok"
+                if r.status_code in (400, 401, 403, 404):
+                    _dead[(key, model)] = time.monotonic() + 3600
                 try:
                     msg = r.json().get("error", {}).get("message", "")[:120]
                 except Exception:

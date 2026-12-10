@@ -588,15 +588,33 @@ async def decide(request: Request):
     return JSONResponse(body, status_code=status)
 
 
+_diag_cache = {}
+
+
+async def _cached(name, fn):
+    """Diagnostics call the LLM, so repeat visits within 60 s get the saved result
+    (keeps strangers from using up our API quota)."""
+    hit = _diag_cache.get(name)
+    if hit and time.monotonic() - hit[0] < 60:
+        return hit[1]
+    res = await fn()
+    _diag_cache[name] = (time.monotonic(), res)
+    return res
+
+
 @app.get("/diag/all")
 async def diag_all():
     """Tests every key + model once with a tiny call. Shows key1, key2, ... never the keys."""
     from compiler import ping_all
-    return await ping_all()
+    return await _cached("all", ping_all)
 
 
 @app.get("/diag")
 async def diag():
+    return await _cached("one", _diag)
+
+
+async def _diag():
     """Checks the LLM setup without revealing the key."""
     import os
     from compiler import _call_llm, _candidates

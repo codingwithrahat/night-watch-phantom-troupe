@@ -37,10 +37,24 @@ decision per event.
 
 ```bash
 pip install -r requirements.txt
-export GEMINI_API_KEY=...        # or ANTHROPIC_API_KEY / OPENAI_API_KEY
-# optional: LLM_PROVIDER=gemini|anthropic|openai  LLM_MODEL=<model name>
+export GEMINI_API_KEY=...            # main key
+# optional:
+#   GEMINI_API_KEYS=key2,key3        # more keys, used when one is rate-limited
+#   GEMINI_MODELS=gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite
+#   CEREBRAS_API_KEY / GROQ_API_KEY / OPENAI_API_KEY (+ OPENAI_BASE_URL, OPENAI_MODEL)
 uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 ```
+
+Keys are read from environment variables only; no key is stored in this repository.
+
+### LLM reliability
+
+- Every (key, model) pair is a candidate. On a retry the next candidate is used.
+- 429 (quota) skips that pair for 15 minutes, 401/403/404 for 1 hour, 5xx for 1 minute.
+- Each compile has a 7.2 s budget (the grader's limit is 8 s per request).
+- A compiled rule is accepted only if every number said in the text appears in it, and every
+  number in it was said in the text; otherwise it is compiled again.
+- `GET /diag` and `GET /diag/all` show which keys and models work (never the keys themselves).
 
 State is kept in memory, so run exactly **one** worker.
 
@@ -54,7 +68,9 @@ python test_night0.py Night_Watch_Night_0.json --url https://<app>    # against 
 
 ## Tech stack
 
-Python 3, FastAPI, Uvicorn, httpx. LLM for rule translation (Gemini / Claude / OpenAI, chosen by env var).
+Python 3, FastAPI, Uvicorn, httpx. Rule translation with Google Gemini (gemini-3.6-flash,
+gemini-3.5-flash-lite, gemini-3.1-flash-lite), with optional Cerebras / Groq / OpenAI fallbacks.
+Hosted on Railway, monitored with UptimeRobot.
 
 ## AI tools used
 
