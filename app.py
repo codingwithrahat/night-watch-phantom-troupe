@@ -588,6 +588,13 @@ async def decide(request: Request):
     return JSONResponse(body, status_code=status)
 
 
+@app.get("/diag/all")
+async def diag_all():
+    """Tests every key + model once with a tiny call. Shows key1, key2, ... never the keys."""
+    from compiler import ping_all
+    return await ping_all()
+
+
 @app.get("/diag")
 async def diag():
     """Checks the LLM setup without revealing the key."""

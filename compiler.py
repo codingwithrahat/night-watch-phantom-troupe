@@ -155,9 +155,13 @@ async def _call_llm(text, attempt=0):
     try:
         return await _call_one(provider, key, model, text)
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 429:
+        code = e.response.status_code
+        if code == 429:
             # quota used up for this key+model: skip it for 15 minutes
             _dead[(key, model)] = time.monotonic() + 900
+        elif code in (400, 401, 403, 404):
+            # bad key or model not allowed for this key: skip it for 1 hour
+            _dead[(key, model)] = time.monotonic() + 3600
         raise
 
 
@@ -321,3 +325,39 @@ def facts_read(compiled_rs):
         if r["enabled"]:
             walk(r["when"])
     return names
+
+
+async def ping_all():
+    """For /diag: one tiny call per (key, model), to see which ones work. Never returns keys."""
+    out = []
+    keys_seen = {}
+    async with httpx.AsyncClient(timeout=10) as client:
+        async def one(provider, key, model):
+            label = f"key{keys_seen.setdefault(key, len(keys_seen) + 1)}:{model}"
+            try:
+                if provider == "gemini":
+                    r = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        headers={"x-goog-api-key": key},
+                        json={"contents": [{"parts": [{"text": "Say OK"}]}]})
+                elif provider.startswith("openai:"):
+                    r = await client.post(provider[7:] + "/chat/completions",
+                                          headers={"Authorization": "Bearer " + key},
+                                          json={"model": model, "max_tokens": 5,
+                                                "messages": [{"role": "user", "content": "Say OK"}]})
+                else:
+                    return label, "skipped"
+                if r.status_code == 200:
+                    return label, "ok"
+                try:
+                    msg = r.json().get("error", {}).get("message", "")[:120]
+                except Exception:
+                    msg = ""
+                return label, f"{r.status_code} {msg}"
+            except Exception as ex:
+                return label, repr(ex)[:120]
+        cands = _candidates()
+        for c in cands:
+            keys_seen.setdefault(c[1], len(keys_seen) + 1)
+        res = await asyncio.gather(*[one(*c) for c in cands])
+    return dict(res)
